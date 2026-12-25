@@ -1,0 +1,684 @@
+From f0bedf3d496e66cc2f648ae30fb06b582821fccb Mon Sep 17 00:00:00 2001
+From: Local Review <review@example.invalid>
+Date: Fri, 25 Dec 2026 09:15:27 +0300
+Subject: [PATCH] Pair a webhook from a one-time link with explicit per-type
+ consent
+
+---
+ OpenHealthExport/App/App.swift              |  18 ++++
+ OpenHealthExport/App/AppModel.swift         |  13 +++
+ OpenHealthExport/Model/Destination.swift    |   3 +-
+ OpenHealthExport/Resources/Info.plist       |  11 +++
+ OpenHealthExport/Sync/Storage.swift         |   9 +-
+ OpenHealthExport/Sync/SyncCoordinator.swift |  24 ++++-
+ OpenHealthExport/Sync/SyncEngine.swift      |   6 +-
+ OpenHealthExport/Sync/Webhook.swift         | 102 +++++++++++++++++++-
+ OpenHealthExport/UI/DestinationsView.swift  |  87 ++++++++++++++++-
+ OpenHealthExportTests/RetryTests.swift      |  94 ++++++++++++++++++
+ OpenHealthExportTests/SyncEngineTests.swift |  14 +++
+ README.md                                   |   1 +
+ docs/pairing.md                             |  76 +++++++++++++++
+ 13 files changed, 447 insertions(+), 11 deletions(-)
+ create mode 100644 docs/pairing.md
+
+diff --git a/OpenHealthExport/App/App.swift b/OpenHealthExport/App/App.swift
+index dd44501..b148321 100644
+--- a/OpenHealthExport/App/App.swift
++++ b/OpenHealthExport/App/App.swift
+@@ -8,12 +8,25 @@ struct ActuallyFreeHealthDataApp: App {
+     @StateObject private var tips = TipJar()
+     @Environment(\.scenePhase) private var scenePhase
+ 
++    @State private var pending: Invitation?
++
+     var body: some Scene {
+         WindowGroup {
+             RootView()
+                 .environmentObject(model)
+                 .environmentObject(tips)
+                 .tint(Brand.accent)
++                .onOpenURL { url in
++                    guard !model.demo, pending == nil else { return }
++                    pending = Invitation(link: PairingLink(url))
++                }
++                .sheet(item: Binding<Invitation?>(
++                    get: { model.settings.onboarded ? pending : nil },
++                    set: { pending = $0 }
++                )) { invitation in
++                    PairingView(link: invitation.link)
++                        .environmentObject(model)
++                }
+         }
+         .onChange(of: scenePhase) { _, phase in
+             switch phase {
+@@ -56,3 +69,8 @@ enum Flags {
+         return v != "NO" && v != "FALSE" && v != "0"
+     }
+ }
++
++private struct Invitation: Identifiable {
++    let id = UUID()
++    let link: PairingLink?
++}
+diff --git a/OpenHealthExport/App/AppModel.swift b/OpenHealthExport/App/AppModel.swift
+index 20692fe..b056d03 100644
+--- a/OpenHealthExport/App/AppModel.swift
++++ b/OpenHealthExport/App/AppModel.swift
+@@ -125,3 +125,16 @@ final class AppModel: ObservableObject {
+         SyncLog.shared.clear()
+     }
+ }
++
++extension AppModel {
++    func connect(_ offer: PairingOffer, selected: Set<HealthType>) -> Bool {
++        guard !demo, settings.onboarded,
++              let d = try? offer.destination(selected: selected, available: settings.types),
++              !destinations.contains(where: { $0.url == d.url }),
++              DestinationStore.appendPaired(d, to: destinations) else { return false }
++        destinations.append(d)
++        selectedTab = 1
++        reloadLog()
++        return true
++    }
++}
+diff --git a/OpenHealthExport/Model/Destination.swift b/OpenHealthExport/Model/Destination.swift
+index 00f7ca6..9496f4a 100644
+--- a/OpenHealthExport/Model/Destination.swift
++++ b/OpenHealthExport/Model/Destination.swift
+@@ -28,6 +28,7 @@ struct Destination: Codable, Equatable, Identifiable, Sendable {
+     var url: String = ""
+     var batchSize: Int = 500
+     var preset: Preset?
++    var pairedTypes: Set<HealthType>? // User-approved ceiling for link-created webhooks.
+     var headers: [HTTPHeader] = []   // not persisted in the JSON file; see DestinationStore
+ 
+     // Files
+@@ -36,7 +37,7 @@ struct Destination: Codable, Equatable, Identifiable, Sendable {
+     var folderName: String?
+ 
+     enum CodingKeys: String, CodingKey {
+-        case id, name, kind, enabled, types, since, url, batchSize, preset, format, folderBookmark, folderName
++        case id, name, kind, enabled, types, since, url, batchSize, preset, pairedTypes, format, folderBookmark, folderName
+     }
+ 
+     var symbol: String {
+diff --git a/OpenHealthExport/Resources/Info.plist b/OpenHealthExport/Resources/Info.plist
+index 0f38eab..c19a7e6 100644
+--- a/OpenHealthExport/Resources/Info.plist
++++ b/OpenHealthExport/Resources/Info.plist
+@@ -2,6 +2,17 @@
+ <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+ <plist version="1.0">
+ <dict>
++	<key>CFBundleURLTypes</key>
++	<array>
++		<dict>
++			<key>CFBundleURLName</key>
++			<string>$(PRODUCT_BUNDLE_IDENTIFIER).pair</string>
++			<key>CFBundleURLSchemes</key>
++			<array>
++				<string>afhd</string>
++			</array>
++		</dict>
++	</array>
+ 	<key>CFBundleDevelopmentRegion</key>
+ 	<string>en</string>
+ 	<key>CFBundleDisplayName</key>
+diff --git a/OpenHealthExport/Sync/Storage.swift b/OpenHealthExport/Sync/Storage.swift
+index 89badc1..c681424 100644
+--- a/OpenHealthExport/Sync/Storage.swift
++++ b/OpenHealthExport/Sync/Storage.swift
+@@ -19,12 +19,15 @@ enum AppFiles {
+         return try? d.decode(T.self, from: data)
+     }
+ 
+-    static func save<T: Encodable>(_ value: T, to name: String) {
++    @discardableResult
++    static func save<T: Encodable>(_ value: T, to name: String) -> Bool {
+         let e = JSONEncoder()
+         e.dateEncodingStrategy = .iso8601
+         e.outputFormatting = [.sortedKeys]
+-        guard let data = try? e.encode(value) else { return }
+-        try? data.write(to: url(name), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
++        do {
++            try e.encode(value).write(to: url(name), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
++            return true
++        } catch { return false }
+     }
+ }
+ 
+diff --git a/OpenHealthExport/Sync/SyncCoordinator.swift b/OpenHealthExport/Sync/SyncCoordinator.swift
+index 84f3ca7..38ff9fa 100644
+--- a/OpenHealthExport/Sync/SyncCoordinator.swift
++++ b/OpenHealthExport/Sync/SyncCoordinator.swift
+@@ -31,6 +31,22 @@ enum DestinationStore {
+         }
+     }
+ 
++    // Only touch the new account. Never publish an enabled destination before its secret is available.
++    static func appendPaired(_ d: Destination, to list: [Destination]) -> Bool {
++        let file = "destinations.json"
++        if FileManager.default.fileExists(atPath: AppFiles.url(file).path) {
++            guard let saved = AppFiles.load([Destination].self, from: file),
++                  saved.map(\.id) == list.map(\.id) else { return false }
++        }
++        guard let data = try? JSONEncoder().encode(d.headers) else { return false }
++        Keychain.set(data, for: d.id.uuidString)
++        guard Keychain.get(d.id.uuidString) == data, AppFiles.save(list + [d], to: file) else {
++            deleteSecrets(d.id)
++            return false
++        }
++        return true
++    }
++
+     static func deleteSecrets(_ id: UUID) { Keychain.set(nil, for: id.uuidString) }
+ }
+ 
+@@ -92,8 +108,12 @@ actor SyncCoordinator {
+         let result: DestinationSyncResult
+         switch d.kind {
+         case .webhook:
+-            let client = WebhookClient(url: d.url, headers: d.headers, batchSize: d.batchSize)
+-            if (try? client.validURL()) == nil {
++            let paired = d.pairedTypes != nil
++            let client = paired ? WebhookClient.pairedWebhook(d)
++                                : WebhookClient(url: d.url, headers: d.headers, batchSize: d.batchSize)
++            if paired && d.headers.isEmpty {
++                result = DestinationSyncResult(error: "Pairing credentials unavailable. Try unlocking or pair again.")
++            } else if (try? client.validURL()) == nil {
+                 result = DestinationSyncResult(error: DeliveryError.badURL.errorDescription)
+             } else {
+                 result = await engine.sync(destination: d, types: settings.types, target: WebhookTarget(client: client),
+diff --git a/OpenHealthExport/Sync/SyncEngine.swift b/OpenHealthExport/Sync/SyncEngine.swift
+index 1a0ec8d..de6b699 100644
+--- a/OpenHealthExport/Sync/SyncEngine.swift
++++ b/OpenHealthExport/Sync/SyncEngine.swift
+@@ -37,7 +37,9 @@ struct SyncEngine: Sendable {
+ 
+     func sync(destination: Destination, types: Set<HealthType>, target: DeliveryTarget, includeRoutes: Bool) async -> DestinationSyncResult {
+         var result = DestinationSyncResult()
+-        for type in HealthType.sorted(types.intersection(destination.types)) {
++        let approved = destination.pairedTypes ?? destination.types
++        let allowRoutes = includeRoutes && destination.pairedTypes == nil
++        for type in HealthType.sorted(types.intersection(destination.types).intersection(approved)) {
+             var pages = 0
+             while pages < maxPagesPerType {
+                 pages += 1
+@@ -45,7 +47,7 @@ struct SyncEngine: Sendable {
+                 let page: FetchPage
+                 do {
+                     page = try await source.fetch(type, anchor: anchor, since: destination.since,
+-                                                  limit: target.pageSize, includeRoutes: includeRoutes && type == .workouts)
++                                                  limit: target.pageSize, includeRoutes: allowRoutes && type == .workouts)
+                 } catch {
+                     result.error = "Reading \(type.title.lowercased()): \(HealthErrors.describe(error))"
+                     return result
+diff --git a/OpenHealthExport/Sync/Webhook.swift b/OpenHealthExport/Sync/Webhook.swift
+index f9517bf..647688d 100644
+--- a/OpenHealthExport/Sync/Webhook.swift
++++ b/OpenHealthExport/Sync/Webhook.swift
+@@ -33,11 +33,18 @@ struct WebhookClient: Sendable {
+     var url: String
+     var headers: [HTTPHeader]
+     var batchSize: Int = 500
++    var paired = false
+     var transport: HTTPTransport = URLSessionTransport()
++
+     var policy = RetryPolicy()
+     var sleep: @Sendable (TimeInterval) async throws -> Void = { try await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) }
+     var timeout: TimeInterval = 30
+ 
++    static func pairedWebhook(_ destination: Destination) -> WebhookClient {
++        WebhookClient(url: destination.url, headers: destination.headers, batchSize: destination.batchSize,
++                      paired: true, transport: URLSessionTransport(session: .pairing))
++    }
++
+     func validURL() throws -> URL {
+         guard let u = URL(string: url.trimmingCharacters(in: .whitespacesAndNewlines)),
+               let scheme = u.scheme?.lowercased(), scheme == "https" || scheme == "http", u.host() != nil
+@@ -84,7 +91,7 @@ struct WebhookClient: Sendable {
+         if !retry { policy.maxAttempts = 1 }
+         return try await policy.run(sleep: sleep) { _ in
+             let (data, response) = try await transport.send(req)
+-            let text = String(decoding: data.prefix(2000), as: UTF8.self)
++            let text = paired ? "" : String(decoding: data.prefix(2000), as: UTF8.self)
+             guard (200...299).contains(response.statusCode) else {
+                 let ra = response.value(forHTTPHeaderField: "Retry-After").flatMap(TimeInterval.init)
+                 throw DeliveryError.http(status: response.statusCode, body: text, retryAfter: ra)
+@@ -93,3 +100,96 @@ struct WebhookClient: Sendable {
+         }
+     }
+ }
++
++/// Neither the exchange code nor a health POST should follow a redirect.
++final class NoRedirect: NSObject, URLSessionTaskDelegate {
++    func urlSession(_ session: URLSession, task: URLSessionTask,
++                    willPerformHTTPRedirection response: HTTPURLResponse,
++                    newRequest request: URLRequest,
++                    completionHandler: @escaping (URLRequest?) -> Void) {
++        completionHandler(nil)
++    }
++}
++
++struct PairingLink: Sendable {
++    let endpoint: URL
++    private let code: String
++
++    init?(_ url: URL) {
++        // Match the entire wire representation. No escaping, userinfo, ports or extra parameters.
++        let parts = url.absoluteString.split(separator: "/", omittingEmptySubsequences: false)
++        guard parts.count == 6, parts.prefix(4).elementsEqual(["afhd:", "", "pair", "v1"]),
++              parts[4].count <= 253, parts[4].contains("."),
++              parts[4].split(separator: ".", omittingEmptySubsequences: false).allSatisfy({
++                  $0.wholeMatch(of: #/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?/#) != nil
++              }),
++              parts[4].split(separator: ".").last?.wholeMatch(of: #/[a-z]{2,63}/#) != nil,
++              parts[5].wholeMatch(of: #/[A-Za-z0-9_-]{22,128}/#) != nil,
++              let endpoint = URL(string: "https://\(parts[4])/.well-known/afhd/pair/v1")
++        else { return nil }
++        self.endpoint = endpoint
++        code = String(parts[5])
++    }
++
++    func redeem(using transport: HTTPTransport = URLSessionTransport(session: .pairing)) async throws -> PairingOffer {
++        var request = URLRequest(url: endpoint, timeoutInterval: 15)
++        request.httpMethod = "POST"
++        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
++        request.httpBody = try JSONEncoder().encode(["code": code])
++        let (data, response) = try await transport.send(request)
++        guard response.statusCode == 200, response.url == endpoint, data.count <= 8192,
++              response.mimeType == "application/json" else { throw PairingOffer.Invalid() }
++        return try PairingOffer(data, endpoint: endpoint)
++    }
++}
++
++extension URLSession {
++    static let pairing: URLSession = {
++        let config = URLSessionConfiguration.ephemeral
++        config.httpCookieStorage = nil
++        config.urlCredentialStorage = nil
++        config.urlCache = nil
++        return URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
++    }()
++}
++
++struct PairingOffer {
++    struct Invalid: Error {}
++    private struct Reply: Decodable {
++        let path: String
++        let token: String
++        let types: [HealthType]
++        let expiresAt: Date
++    }
++
++    let url: URL
++    let types: Set<HealthType>
++    private let reply: Reply
++
++    init(_ data: Data, endpoint: URL, now: Date = Date()) throws {
++        let decoder = JSONDecoder()
++        decoder.dateDecodingStrategy = .iso8601
++        let r = try decoder.decode(Reply.self, from: data)
++        guard (1...256).contains(r.path.count),
++              r.path.wholeMatch(of: #/(?:/[a-zA-Z0-9_-]+)+/#) != nil,
++              r.token.wholeMatch(of: #/[A-Za-z0-9._~-]{16,2048}/#) != nil,
++              !r.path.contains(r.token),
++              !r.types.isEmpty, Set(r.types).count == r.types.count,
++              r.expiresAt > now, r.expiresAt.timeIntervalSince(now) <= 300,
++              let url = URL(string: r.path, relativeTo: endpoint)?.absoluteURL,
++              url.host == endpoint.host else { throw Invalid() }
++        self.url = url
++        types = Set(r.types)
++        reply = r
++    }
++
++    func destination(selected: Set<HealthType>, available: Set<HealthType>, now: Date = Date()) throws -> Destination {
++        guard now < reply.expiresAt, !selected.isEmpty, selected.isSubset(of: types.intersection(available)),
++              let host = url.host else { throw Invalid() }
++        // Disk dates have second precision. Never round back into history.
++        return Destination(name: host, kind: .webhook, types: selected,
++                           since: Date(timeIntervalSince1970: ceil(now.timeIntervalSince1970)),
++                           url: url.absoluteString, pairedTypes: selected,
++                           headers: [HTTPHeader(name: "Authorization", value: "Bearer " + reply.token)])
++    }
++}
+diff --git a/OpenHealthExport/UI/DestinationsView.swift b/OpenHealthExport/UI/DestinationsView.swift
+index 0599e31..30dccce 100644
+--- a/OpenHealthExport/UI/DestinationsView.swift
++++ b/OpenHealthExport/UI/DestinationsView.swift
+@@ -109,11 +109,19 @@ struct DestinationEditor: View {
+                     Toggle("Enabled", isOn: $draft.enabled)
+                 }
+                 switch draft.kind {
+-                case .webhook: webhookSection
++                case .webhook:
++                    if draft.pairedTypes != nil {
++                        Section("Paired webhook") {
++                            Text(verbatim: draft.url)
++                            Text("GPS routes excluded. To change the receiver or credentials, pair again.")
++                        }
++                    } else {
++                        webhookSection
++                    }
+                 case .files: filesSection
+                 }
+                 Section {
+-                    ForEach(HealthType.sorted(model.settings.types)) { t in
++                    ForEach(HealthType.sorted(model.settings.types.intersection(draft.pairedTypes ?? model.settings.types))) { t in
+                         Toggle(isOn: Binding(get: { draft.types.contains(t) },
+                                              set: { if $0 { draft.types.insert(t) } else { draft.types.remove(t) } })) {
+                             Label(t.title, systemImage: t.symbol)
+@@ -260,3 +268,78 @@ struct DestinationEditor: View {
+         }
+     }
+ }
++
++struct PairingView: View {
++    let link: PairingLink?
++    @EnvironmentObject private var model: AppModel
++    @Environment(\.dismiss) private var dismiss
++    @State private var loading = false
++    @State private var offer: PairingOffer?
++    @State private var selected: Set<HealthType> = []
++    @State private var failure: String?
++
++    var body: some View {
++        NavigationStack {
++            Form {
++                if let failure {
++                    Text(failure)
++                } else if let offer {
++                    Section("Send automatically to") {
++                        Text(verbatim: offer.url.absoluteString)
++                        Text("Only connect if you started this on your own account and recognize this address.")
++                    }
++                    let available = offer.types.intersection(model.settings.types)
++                    if available.isEmpty {
++                        Text("No requested types are enabled. Review your choices in About and request a new link.")
++                    } else {
++                        Section {
++                            ForEach(HealthType.sorted(available)) { type in
++                                Toggle(isOn: Binding(get: { selected.contains(type) }, set: { on in
++                                    if on { selected.insert(type) } else { selected.remove(type) }
++                                })) {
++                                    VStack(alignment: .leading) {
++                                        Text(type.title)
++                                        Text(type.subtitle).font(.caption)
++                                    }
++                                }
++                            }
++                        } footer: {
++                            Text("From now on, syncs can send selected records and deletion IDs in the background. No past samples or GPS routes. Disable or delete in Destinations to stop.")
++                        }
++                        Button("Connect and enable sync") {
++                            if model.connect(offer, selected: selected) {
++                                dismiss()
++                            } else {
++                                failure = "Couldn’t save. Check Destinations for an existing webhook or request a fresh link."
++                            }
++                        }
++                        .disabled(selected.isEmpty)
++                    }
++                } else if let link {
++                    Section("Pairing address") {
++                        Text(verbatim: link.endpoint.absoluteString)
++                        Text("Continue sends a one-time code to this address. No health records are included. You’ll review what to share next.")
++                        Button("Continue") { loading = true }.disabled(loading)
++                        if loading { ProgressView() }
++                    }
++                } else {
++                    Text("Invalid pairing link. Request a new one.")
++                }
++            }
++            .navigationTitle("Connect webhook")
++            .navigationBarTitleDisplayMode(.inline)
++            .toolbar {
++                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
++            }
++            .task(id: loading) {
++                guard loading, let link else { return }
++                do {
++                    let result = try await link.redeem()
++                    if !Task.isCancelled { offer = result }
++                } catch {
++                    failure = "Pairing failed. The code may be expired or already used. Request a new link."
++                }
++            }
++        }
++    }
++}
+diff --git a/OpenHealthExportTests/RetryTests.swift b/OpenHealthExportTests/RetryTests.swift
+index ee2b2cb..f6da642 100644
+--- a/OpenHealthExportTests/RetryTests.swift
++++ b/OpenHealthExportTests/RetryTests.swift
+@@ -134,3 +134,97 @@ final class RetryTests: XCTestCase {
+         XCTAssertNoThrow(try WebhookClient(url: " https://x.com/a ", headers: []).validURL())
+     }
+ }
++
++final class PairingTests: XCTestCase {
++    private let link = "afhd://pair/v1/receiver.example/abcdefghijklmnopqrstuv"
++    private let token = "test-only-secret-value"
++
++    private func reply(path: String = "/health", types: [String] = ["steps", "sleep"],
++                       ttl: Double = 120, credential: String? = nil) throws -> Data {
++        try JSONSerialization.data(withJSONObject: [
++            "token": credential ?? token, "path": path, "types": types,
++            "expiresAt": ISO8601DateFormatter().string(from: Date().addingTimeInterval(ttl))
++        ])
++    }
++
++    func testRejectsAmbiguousLinks() throws {
++        for bad in [link + "?token=x", link + "#x", link + "/more", "afhd://pair/v1/a.example/short",
++                    link.replacingOccurrences(of: "v1", with: "v2")] {
++            XCTAssertNil(PairingLink(try XCTUnwrap(URL(string: bad))))
++        }
++        for host in ["a@b.example", "localhost", "a.example:80", "a..example", "127.0.0.1", "-a.example"] {
++            let url = try XCTUnwrap(URL(string: link.replacingOccurrences(of: "receiver.example", with: host)))
++            XCTAssertNil(PairingLink(url))
++        }
++    }
++
++    private struct Receiver: HTTPTransport {
++        let data: Data
++        func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
++            XCTAssertEqual(request.url?.absoluteString, "https://receiver.example/.well-known/afhd/pair/v1")
++            XCTAssertEqual(request.httpMethod, "POST")
++            XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
++            XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: XCTUnwrap(request.httpBody)),
++                           ["code": "abcdefghijklmnopqrstuv"])
++            return (data, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
++                                          headerFields: ["Content-Type": "application/json"])!)
++        }
++    }
++
++    func testLinkToDestinationRequiresConsentAndKeepsSecretOutOfJSON() async throws {
++        let invitation = try XCTUnwrap(PairingLink(URL(string: link)!))
++        let offer = try await invitation.redeem(using: Receiver(data: reply()))
++        for selected: Set<HealthType> in [[], [.sleep], [.workouts]] {
++            XCTAssertThrowsError(try offer.destination(selected: selected, available: [.steps, .workouts]))
++        }
++        let now = Date()
++        XCTAssertThrowsError(try offer.destination(selected: [.steps], available: [.steps], now: now.addingTimeInterval(301)))
++        let d = try offer.destination(selected: [.steps], available: [.steps], now: now)
++        XCTAssertGreaterThanOrEqual(d.since, now)
++        XCTAssertEqual(d.url, "https://receiver.example/health")
++        XCTAssertEqual(d.types, [.steps])
++        XCTAssertEqual(d.headers.first?.value, "Bearer " + token)
++        let json = try JSONEncoder().encode(d)
++        XCTAssertFalse(String(decoding: json, as: UTF8.self).contains(token))
++        XCTAssertEqual(try JSONDecoder().decode(Destination.self, from: json).pairedTypes, [.steps])
++    }
++
++    func testRejectsUnsafeOffers() throws {
++        let endpoint = try XCTUnwrap(PairingLink(URL(string: link)!)).endpoint
++        for data in try [reply(path: "//other.example"), reply(path: "/../x"), reply(path: "/x?token=y"),
++                         reply(types: []), reply(types: ["unknown"]), reply(types: ["steps", "steps"]),
++                         reply(ttl: -1), reply(ttl: 600), reply(credential: token + "\r\nX: y")] {
++            XCTAssertThrowsError(try PairingOffer(data, endpoint: endpoint))
++        }
++    }
++
++    func testNoRetryForRedirectExpiredOrUsedCode() async throws {
++        let invitation = try XCTUnwrap(PairingLink(URL(string: link)!))
++        for status in [307, 409, 410, 503] {
++            let transport = ScriptedTransport([.status(status)])
++            do {
++                _ = try await invitation.redeem(using: transport)
++                XCTFail("Expected rejection")
++            } catch { XCTAssertEqual(transport.requests.count, 1) }
++        }
++    }
++}
++
++extension PairingTests {
++    func testPairedWebhookRejectsRedirectsAndSuppressesResponseText() async throws {
++        let invitation = try XCTUnwrap(PairingLink(URL(string: link)!))
++        let offer = try await invitation.redeem(using: Receiver(data: reply()))
++        let destination = try offer.destination(selected: [.steps], available: [.steps])
++        var client = WebhookClient.pairedWebhook(destination)
++        let session = try XCTUnwrap((client.transport as? URLSessionTransport)?.session)
++        XCTAssertTrue(session.delegate is NoRedirect)
++        XCTAssertNil(session.configuration.httpCookieStorage)
++        client.transport = ScriptedTransport([.status(400)])
++        do {
++            _ = try await client.sendTest()
++            XCTFail("Expected HTTP failure")
++        } catch {
++            XCTAssertEqual(error as? DeliveryError, .http(status: 400, body: "", retryAfter: nil))
++        }
++    }
++}
+diff --git a/OpenHealthExportTests/SyncEngineTests.swift b/OpenHealthExportTests/SyncEngineTests.swift
+index 88b3773..2041789 100644
+--- a/OpenHealthExportTests/SyncEngineTests.swift
++++ b/OpenHealthExportTests/SyncEngineTests.swift
+@@ -7,6 +7,7 @@ final class FakeSource: HealthDataSource, @unchecked Sendable {
+     var samples: [HealthType: [MetricSample]] = [:]
+     var deletions: [HealthType: [(afterIndex: Int, id: String)]] = [:]
+     var fetches = 0
++    var requestedRoutes = false
+     var failWith: Error?
+ 
+     func add(_ type: HealthType, _ ids: [String]) {
+@@ -15,6 +16,7 @@ final class FakeSource: HealthDataSource, @unchecked Sendable {
+ 
+     func fetch(_ type: HealthType, anchor: Data?, since: Date?, limit: Int, includeRoutes: Bool) async throws -> FetchPage {
+         fetches += 1
++        requestedRoutes = requestedRoutes || includeRoutes
+         if let failWith { throw failWith }
+         let start = anchor.map { Int(String(decoding: $0, as: UTF8.self))! } ?? 0
+         let all = samples[type] ?? []
+@@ -148,3 +150,15 @@ final class SyncEngineTests: XCTestCase {
+         XCTAssertTrue(anchors.all.isEmpty)
+     }
+ }
++
++extension SyncEngineTests {
++    func testPairedScopeCeilingAndNoRoutes() async {
++        let source = FakeSource()
++        let engine = SyncEngine(source: source, anchors: MemoryAnchorStore())
++        var d = Destination.webhook(types: [.steps, .workouts])
++        d.pairedTypes = [.workouts]
++        _ = await engine.sync(destination: d, types: d.types, target: RecordingTarget(), includeRoutes: true)
++        XCTAssertEqual(source.fetches, 1)
++        XCTAssertFalse(source.requestedRoutes)
++    }
++}
+diff --git a/README.md b/README.md
+index e7fc792..52f5f85 100644
+--- a/README.md
++++ b/README.md
+@@ -27,6 +27,7 @@ It's fully open source (MIT), so if it's missing something, go make it better.
+ - **Send it where you want:**
+   - **Webhook:** a JSON `POST` to any URL, with your own headers (`Authorization: Bearer …`), batching, retries
+     with backoff, and a **Send test** button.
++    Compatible receivers can also offer a [pairing link](docs/pairing.md) to skip typing the URL and headers.
+   - **Files / iCloud Drive:** JSON or CSV, written to any folder you pick in the Files app.
+   - **Export now:** any date range, as JSON or CSV, through the share sheet (AirDrop, Mail, Save to Files…).
+   - **Agent Office preset:** fills in a webhook that matches [Agent Office](#agent-office)'s ingest.
+diff --git a/docs/pairing.md b/docs/pairing.md
+new file mode 100644
+index 0000000..5f0a243
+--- /dev/null
++++ b/docs/pairing.md
+@@ -0,0 +1,76 @@
++# Pair a webhook (v1)
++
++From your signed-in receiver account on the same iPhone, tap its Connect link.
++Finish normal Health setup if prompted. Check the full HTTPS address before continuing.
++Continue exchanges the code only. Check the destination again, choose types (all start
++off), then tap **Connect and enable sync**. Cancel saves nothing. If the code has
++already been exchanged, start again with a fresh link.
++
++The next normal sync can send records starting at confirmation (rounded up to the next
++second). No test or sync is triggered by pairing. Existing destinations still sync normally.
++Workouts include totals and heart rate summaries, never GPS routes for paired destinations.
++Records may include source names and deletion IDs. In Destinations you can pause, change
++the history date, narrow the approved types or delete. Revoke access and manage previously
++received data at the receiver too. Pair again to change accounts or expand the approved set.
++An exact matching webhook URL must be removed before pairing it again.
++
++## Receiver contract
++
++Use your own HTTPS service. No central registry, callback or app server is needed.
++This example uses a reserved domain and dummy values. Replace the date at runtime.
++
++```html
++<a href="afhd://pair/v1/receiver.example/abcdefghijklmnopqrstuv">Connect health data</a>
++```
++
++Use a lowercase ASCII DNS name (no port), then 22–128 unpadded base64url characters.
++No query, fragment or extra path. Generate at least 128 random bits per code, bind it
++to the signed-in account and requested types, and expire it within five minutes.
++Require deliberate user action to issue the link. Protect issuance against CSRF.
++
++```http
++POST /.well-known/afhd/pair/v1 HTTP/1.1
++Host: receiver.example
++Content-Type: application/json
++
++{"code":"abcdefghijklmnopqrstuv"}
++```
++
++Atomically consume the code once, even with concurrent requests. Reject reused or
++expired codes (e.g. 409 or 410). Rate-limit attempts. Return 200 JSON (≤8192 bytes)
++with a UTC ISO 8601 confirmation deadline without fractional seconds, still in the future
++and at most five minutes away. The deadline applies to setup, not token lifetime.
++
++```json
++{
++  "path": "/api/health",
++  "token": "synthetic-example-only",
++  "types": ["steps", "sleep"],
++  "expiresAt": "2030-01-01T12:03:00Z"
++}
++```
++
++Use a public path of at most 256 characters, slash-separated nonempty segments of
++ASCII letters, digits, hyphen or underscore. No credentials in paths. Both endpoints
++use the same HTTPS origin and must work without redirects. The app supplies only the
++Authorization bearer header from the reply. Use a new revocable, upload-only token
++(16–2048 ASCII letters, digits or `._~-`), restricted to that account and scope.
++Expire unused credentials after a suitable grace period. Accept the existing
++[export schema](../README.md#receiver-schema) and enforce scopes at ingestion.
++
++Request a nonempty list without duplicates from `workouts`, `heartRate`,
++`restingHeartRate`, `heartRateVariability`, `steps`, `activeEnergy`,
++`exerciseMinutes`, `sleep`, `bodyMass`. Unknown types fail closed. Global choices
++and local approval further limit this list. The receiver cannot select types, dates
++or custom headers for the user.
++
++## Trust boundaries
++
++Custom schemes do not verify the calling website or guarantee exclusive app ownership.
++Another app might intercept a code, or someone might send a link for their own account.
++Only open a link you just created yourself. The host identifies the service, not the
++account. Consider a separate signed-in account confirmation before accepting uploads.
++Never grant read access through these codes. Avoid third-party scripts and analytics
++on the pairing page. Use no-store responses, redact links, codes, headers and bodies
++from logs, and never include bearer tokens in links or QR codes. If the app isn't
++installed, offer manual setup and a new link after installation.
+-- 
+2.56.1
+
