@@ -1,0 +1,69 @@
+name: Validate webhook pairing (fork only)
+on:
+  push:
+    branches: ['ci/pairing-validation']
+    paths: ['.github/workflows/verify-pairing.yml', 'AFHD-pairing.patch']
+permissions:
+  contents: read
+concurrency:
+  group: pairing-validation
+  cancel-in-progress: false
+
+jobs:
+  ios:
+    if: github.repository == 'happylearner99/actually-free-health-data'
+    runs-on: macos-26
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Check reviewed patch and prepare project
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "7573a72f108057a321236f87374d089eb9343b8758652d81ba3dcb88910fc7ad  AFHD-pairing.patch" | shasum -a 256 -c -
+          git apply --check AFHD-pairing.patch
+          git apply AFHD-pairing.patch
+          git diff --check
+          xcodebuild -version
+          brew install xcodegen
+          xcodegen generate
+      - name: Build and run simulator tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcrun simctl list devices available -j > "$RUNNER_TEMP/devices.json"
+          UDID=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); p=[v for k,vs in d["devices"].items() if "iOS" in k for v in vs if v["name"].startswith("iPhone") and v.get("isAvailable")]; assert p, "No available iPhone simulator"; print(next((v for v in p if v["name"]=="iPhone 17 Pro"),p[0])["udid"])' "$RUNNER_TEMP/devices.json")
+          xcodebuild -project OpenHealthExport.xcodeproj -scheme OpenHealthExport -destination "platform=iOS Simulator,id=$UDID" -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO test
+
+  publish-reviewed-tree:
+    needs: ios
+    if: github.repository == 'happylearner99/actually-free-health-data'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+      - name: Publish exact tested tree to contribution branch only
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "7573a72f108057a321236f87374d089eb9343b8758652d81ba3dcb88910fc7ad  AFHD-pairing.patch" | sha256sum -c -
+          base=806e02c849422c9c38356dcee22c056af158e7fc
+          expected=7b673353a6fbe2f302376ef8aaa96a04bf7b6992
+          branch=feature/one-tap-webhook-pairing
+          git fetch origin "refs/heads/$branch"
+          test "$(git rev-parse FETCH_HEAD)" = "$expected"
+          git worktree add --detach "$RUNNER_TEMP/reviewed-tree" "$base"
+          git -C "$RUNNER_TEMP/reviewed-tree" apply --check "$GITHUB_WORKSPACE/AFHD-pairing.patch"
+          git -C "$RUNNER_TEMP/reviewed-tree" apply "$GITHUB_WORKSPACE/AFHD-pairing.patch"
+          git -C "$RUNNER_TEMP/reviewed-tree" add -A
+          tree=$(git -C "$RUNNER_TEMP/reviewed-tree" write-tree)
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit-tree "$tree" -p "$expected" -m "Complete reviewed one-tap webhook pairing feature" > "$RUNNER_TEMP/commit"
+          commit=$(cat "$RUNNER_TEMP/commit")
+          git diff --check "$base" "$commit"
+          git push origin "$commit:refs/heads/$branch"
